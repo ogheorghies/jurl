@@ -11,11 +11,13 @@ pub struct Rule {
     pub match_method: Option<String>,
     pub match_md: Vec<(String, Value)>,
     pub headers: Map<String, Value>,
+    pub concurrency: Option<usize>,
 }
 
 pub struct Config {
     pub default_headers: Map<String, Value>,
     pub default_outputs: Vec<(String, String)>,
+    pub global_concurrency: usize,
     pub rules: Vec<Rule>,
 }
 
@@ -24,6 +26,7 @@ impl Config {
         Config {
             default_headers: Map::new(),
             default_outputs: Vec::new(),
+            global_concurrency: 1,
             rules: Vec::new(),
         }
     }
@@ -53,6 +56,12 @@ impl Config {
             }
         }
 
+        let global_concurrency = obj
+            .get("concurrency")
+            .and_then(|v| v.as_u64())
+            .map(|v| v.max(1) as usize)
+            .unwrap_or(1);
+
         let rules = obj
             .get("rules")
             .and_then(|v| v.as_array())
@@ -62,6 +71,7 @@ impl Config {
         Config {
             default_headers,
             default_outputs,
+            global_concurrency,
             rules,
         }
     }
@@ -101,6 +111,21 @@ impl Config {
 
         merged
     }
+
+    /// Return indices of rules that match and have a concurrency limit.
+    pub fn matching_concurrency_rules(
+        &self,
+        method: &str,
+        url: &str,
+        md: &Option<Value>,
+    ) -> Vec<usize> {
+        self.rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.concurrency.is_some() && rule_matches(rule, method, url, md))
+            .map(|(i, _)| i)
+            .collect()
+    }
 }
 
 fn parse_rule(val: &Value) -> Rule {
@@ -138,11 +163,17 @@ fn parse_rule(val: &Value) -> Rule {
     }
     expand_headers(&mut headers);
 
+    let concurrency = obj
+        .get("concurrency")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.max(1) as usize);
+
     Rule {
         match_url,
         match_method,
         match_md,
         headers,
+        concurrency,
     }
 }
 

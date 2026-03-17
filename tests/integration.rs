@@ -351,3 +351,44 @@ fn patch_method() {
     let body = parse_json(&out);
     assert_eq!(body["json"]["k"], "v");
 }
+
+// --- Concurrency ---
+
+#[test]
+fn concurrency_parallel_faster_than_sequential() {
+    // 3 requests to /delay/1 with concurrency 3 should complete in ~1s, not ~3s
+    let input = r#"{"g": "https://httpbin.org/delay/1", "1": "s.code"}
+{"g": "https://httpbin.org/delay/1", "1": "s.code"}
+{"g": "https://httpbin.org/delay/1", "1": "s.code"}"#;
+    let start = std::time::Instant::now();
+    let out = jurl_with_config(input, Some(r#"{"concurrency": 3}"#));
+    let elapsed = start.elapsed();
+    assert!(out.matches("200").count() == 3, "all 3 should return 200");
+    assert!(elapsed.as_secs() < 3, "should complete in under 3s with concurrency 3, took {}s", elapsed.as_secs());
+}
+
+#[test]
+fn concurrency_default_sequential() {
+    // Default concurrency is 1 — 2 requests to /delay/1 should take ~2s
+    let input = r#"{"g": "https://httpbin.org/delay/1", "1": "s.code"}
+{"g": "https://httpbin.org/delay/1", "1": "s.code"}"#;
+    let start = std::time::Instant::now();
+    let out = jurl(input);
+    let elapsed = start.elapsed();
+    assert!(out.matches("200").count() == 2);
+    assert!(elapsed.as_secs() >= 2, "should take at least 2s sequentially, took {}s", elapsed.as_secs());
+}
+
+#[test]
+fn concurrency_per_endpoint_limit() {
+    // Global concurrency 4, but per-endpoint limit 1 for httpbin delay
+    // 2 requests to /delay/1 with per-endpoint limit 1 should take ~2s
+    let input = r#"{"g": "https://httpbin.org/delay/1", "1": "s.code"}
+{"g": "https://httpbin.org/delay/1", "1": "s.code"}"#;
+    let config = r#"{"concurrency": 4, "rules": [{"match": {"u": "**httpbin.org/delay**"}, "concurrency": 1}]}"#;
+    let start = std::time::Instant::now();
+    let out = jurl_with_config(input, Some(config));
+    let elapsed = start.elapsed();
+    assert!(out.matches("200").count() == 2);
+    assert!(elapsed.as_secs() >= 2, "per-endpoint limit 1 should serialize requests, took {}s", elapsed.as_secs());
+}

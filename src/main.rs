@@ -7,10 +7,12 @@ use argh::FromArgs;
 use atom::{Atom, Format, RequestData, ResponseData, StatusParts, UrlParts, parse_format, render};
 use config::Config;
 use template::expand_path;
-use reqwest::blocking::Client;
+use reqwest::Client;
 use serde_json::{Map, Value};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use url::Url;
 
 /// JSON-driven HTTP client with shortcuts, flexible output routing, and rule-based middleware.
@@ -45,6 +47,12 @@ enum Dest {
     FilePath(String),
 }
 
+struct OutputBuffer {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
 fn parse_dest(key: &str) -> Dest {
     if key == "1" {
         Dest::Stdout
@@ -55,7 +63,7 @@ fn parse_dest(key: &str) -> Dest {
     }
 }
 
-fn execute(line: &str, client: &Client, idx: usize, config: &Config) {
+async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> OutputBuffer {
     let json: Value = serde_json::from_str(line).unwrap();
     let obj = json.as_object().unwrap();
 
@@ -142,14 +150,21 @@ fn execute(line: &str, client: &Client, idx: usize, config: &Config) {
             }
         } else if content_type.starts_with("multipart/form-data") {
             if let Value::Object(fields) = b {
-                let mut form = reqwest::blocking::multipart::Form::new();
+                let mut form = reqwest::multipart::Form::new();
                 for (k, v) in fields {
                     match v {
                         Value::String(s) if s.starts_with("file://") => {
-                            let path = &s[7..];
-                            form = form
-                                .file(k.clone(), path)
+                            let path = s[7..].to_string();
+                            let file_bytes = std::fs::read(&path)
                                 .unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
+                            let file_name = std::path::Path::new(&path)
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            let part = reqwest::multipart::Part::bytes(file_bytes)
+                                .file_name(file_name);
+                            form = form.part(k.clone(), part);
                         }
                         Value::String(s) => {
                             form = form.text(k.clone(), s.clone());
@@ -190,7 +205,7 @@ fn execute(line: &str, client: &Client, idx: usize, config: &Config) {
         md,
     };
 
-    let resp = req.send().unwrap();
+    let resp = req.send().await.unwrap();
 
     let version = format!("{:?}", resp.version());
     let status = resp.status();
@@ -209,7 +224,7 @@ fn execute(line: &str, client: &Client, idx: usize, config: &Config) {
         resp_headers_json.insert(name.to_string(), Value::String(v_str));
     }
 
-    let body_bytes = resp.bytes().unwrap().to_vec();
+    let body_bytes = resp.bytes().await.unwrap().to_vec();
 
     let resp_data = ResponseData {
         status_line,
@@ -219,24 +234,45 @@ fn execute(line: &str, client: &Client, idx: usize, config: &Config) {
         body_bytes,
     };
 
+    let mut buf = OutputBuffer {
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        files: Vec::new(),
+    };
+
     for (dest, fmt) in &outputs {
         let data = render(fmt, &resp_data, &req_data);
         match dest {
-            Dest::Stdout => io::stdout().write_all(&data).unwrap(),
-            Dest::Stderr => io::stderr().write_all(&data).unwrap(),
+            Dest::Stdout => buf.stdout.extend_from_slice(&data),
+            Dest::Stderr => buf.stderr.extend_from_slice(&data),
             Dest::FilePath(template) => {
                 let path = expand_path(template, &resp_data, &req_data);
-                if let Some(parent) = std::path::Path::new(&path).parent() {
-                    fs::create_dir_all(parent).unwrap();
-                }
-                let mut f = fs::File::create(&path).unwrap();
-                f.write_all(&data).unwrap();
+                buf.files.push((path, data.to_vec()));
             }
         }
     }
+
+    buf
 }
 
-fn main() {
+fn flush_output(buf: OutputBuffer) {
+    if !buf.stdout.is_empty() {
+        io::stdout().write_all(&buf.stdout).unwrap();
+    }
+    if !buf.stderr.is_empty() {
+        io::stderr().write_all(&buf.stderr).unwrap();
+    }
+    for (path, data) in &buf.files {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(data).unwrap();
+    }
+}
+
+#[tokio::main]
+async fn main() {
     let args: Args = argh::from_env();
 
     if args.version {
@@ -254,12 +290,76 @@ fn main() {
     };
 
     let stdin = io::stdin().lock();
-    let mut idx = 0;
-    for line in stdin.lines() {
-        let line = line.unwrap();
-        if !line.is_empty() {
-            execute(&line, &client, idx, &config);
-            idx += 1;
+    let lines: Vec<String> = stdin
+        .lines()
+        .map(|l| l.unwrap())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let config = Arc::new(config);
+    let global_sem = Arc::new(Semaphore::new(config.global_concurrency));
+
+    // Create per-rule semaphores for rules that have concurrency limits
+    let rule_sems: Arc<Vec<Option<Arc<Semaphore>>>> = Arc::new(
+        config
+            .rules
+            .iter()
+            .map(|r| r.concurrency.map(|c| Arc::new(Semaphore::new(c))))
+            .collect(),
+    );
+
+    let mut handles = Vec::new();
+    for (idx, line) in lines.into_iter().enumerate() {
+        let client = client.clone();
+        let config = Arc::clone(&config);
+        let sem = Arc::clone(&global_sem);
+        let rule_sems = Arc::clone(&rule_sems);
+
+        // Pre-parse to find method, url, md for rule matching
+        let json: Value = serde_json::from_str(&line).unwrap();
+        let obj = json.as_object().unwrap();
+        let mut method = None;
+        let mut url = None;
+        let mut md = None;
+        for (key, val) in obj {
+            if let Some(m) = resolve_method(key) {
+                method = Some(m.to_string());
+                url = Some(val.as_str().unwrap().to_string());
+            } else if key.to_lowercase() == "md" {
+                md = Some(val.clone());
+            }
         }
+        let method_str = method.unwrap_or_default();
+        let url_str = url.unwrap_or_default();
+        let matching_rules = config.matching_concurrency_rules(&method_str, &url_str, &md);
+
+        // Collect the semaphores we need to acquire
+        let needed_sems: Vec<Arc<Semaphore>> = matching_rules
+            .iter()
+            .filter_map(|&i| rule_sems[i].as_ref().map(Arc::clone))
+            .collect();
+
+        let handle = tokio::spawn(async move {
+            let _global_permit = sem.acquire().await.unwrap();
+            // Acquire all per-rule permits
+            let mut _rule_permits = Vec::new();
+            for s in &needed_sems {
+                _rule_permits.push(s.acquire().await.unwrap());
+            }
+            let buf = execute(&line, &client, idx, &config).await;
+            (idx, buf)
+        });
+        handles.push(handle);
+    }
+
+    // Collect results and output in request order
+    let mut results: Vec<(usize, OutputBuffer)> = Vec::new();
+    for handle in handles {
+        results.push(handle.await.unwrap());
+    }
+    results.sort_by_key(|(idx, _)| *idx);
+
+    for (_, buf) in results {
+        flush_output(buf);
     }
 }

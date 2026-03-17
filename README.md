@@ -204,6 +204,27 @@ jurl '{
 
 Merge order: config defaults → matching rules (in order) → per-request headers.
 
+### Concurrency
+
+By default, requests run sequentially (`concurrency: 1`). Set `concurrency` in batch config to run requests in parallel:
+
+```
+jurl '{"concurrency": 10}'
+```
+
+Per-endpoint limits can be set via rules — the request must satisfy both the global and per-endpoint limit:
+
+```bash
+cat <<'EOF' | yq -o json > /tmp/config.json
+concurrency: 10                      # up to 10 requests in flight globally
+rules:
+  - match: {u: "**slow-api.com**"}
+    concurrency: 2                   # but at most 2 to slow-api.com
+EOF
+```
+
+Output is buffered per-request and written atomically, so there is no interleaving.
+
 ## Cookbook
 
 Simple GET — default output is JSON with base64 body, headers, status:
