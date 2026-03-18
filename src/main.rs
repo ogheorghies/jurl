@@ -6,6 +6,7 @@ mod template;
 use argh::FromArgs;
 use atom::{Atom, Format, RequestData, ResponseData, StatusParts, UrlParts, parse_format, render};
 use config::Config;
+use futures_util::StreamExt;
 use template::expand_path;
 use reqwest::Client;
 use serde_json::{Map, Value};
@@ -43,8 +44,11 @@ fn resolve_method(key: &str) -> Option<&'static str> {
 
 enum Dest {
     Stdout,
+    StdoutStream,
     Stderr,
+    StderrStream,
     FilePath(String),
+    FileStream(String),
 }
 
 struct OutputBuffer {
@@ -53,17 +57,46 @@ struct OutputBuffer {
     files: Vec<(String, Vec<u8>)>,
 }
 
+fn path_has_unique_template(path: &str) -> bool {
+    path.contains("{{idx}}")
+}
+
 fn parse_dest(key: &str) -> Dest {
     if key == "1" {
         Dest::Stdout
     } else if key == "2" {
         Dest::Stderr
     } else {
-        Dest::FilePath(key.strip_prefix("file://").unwrap().to_string())
+        let path = key.strip_prefix("file://").unwrap();
+        if let Some(base) = path.strip_suffix("?stream") {
+            Dest::FileStream(base.to_string())
+        } else {
+            // Auto-stream decision deferred — need to check format is Raw(B)
+            Dest::FilePath(path.to_string())
+        }
     }
 }
 
-async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> OutputBuffer {
+/// Promote destinations to streaming when safe: format is raw body and
+/// either the path contains {{idx}} (unique per request) or concurrency is 1.
+fn maybe_auto_stream(dest: &mut Dest, fmt: &Format, concurrent: bool) {
+    if !matches!(fmt, Format::Raw(Atom::B)) {
+        return;
+    }
+    match dest {
+        Dest::FilePath(path) => {
+            if path_has_unique_template(path) || !concurrent {
+                *dest = Dest::FileStream(std::mem::take(path));
+            }
+        }
+        Dest::Stdout if !concurrent => *dest = Dest::StdoutStream,
+        Dest::Stderr if !concurrent => *dest = Dest::StderrStream,
+        _ => {}
+    }
+}
+
+
+async fn execute(line: &str, client: &Client, idx: usize, config: &Config, concurrent: bool) -> OutputBuffer {
     let json: Value = serde_json::from_str(line).unwrap();
     let obj = json.as_object().unwrap();
 
@@ -103,6 +136,11 @@ async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> Ou
         }
     }
 
+    // Auto-promote file destinations to streaming when safe
+    for (dest, fmt) in &mut outputs {
+        maybe_auto_stream(dest, fmt, concurrent);
+    }
+
     let method = method.expect("no HTTP method found");
     let url = url.expect("no URL found");
 
@@ -121,7 +159,6 @@ async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> Ou
     let mut req_headers_json = Map::new();
     for (k, v) in &merged_headers {
         let v_str = v.as_str().unwrap();
-        // Skip Content-Type for multipart — reqwest sets it with the boundary
         if k.eq_ignore_ascii_case("content-type") && content_type.starts_with("multipart/form-data")
         {
             continue;
@@ -224,7 +261,69 @@ async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> Ou
         resp_headers_json.insert(name.to_string(), Value::String(v_str));
     }
 
-    let body_bytes = resp.bytes().await.unwrap().to_vec();
+    // Check if any output needs streaming
+    let has_stream = outputs.iter().any(|(d, _)| {
+        matches!(d, Dest::FileStream(_) | Dest::StdoutStream | Dest::StderrStream)
+    });
+
+    let body_bytes = if has_stream {
+        let mut stream = resp.bytes_stream();
+        let mut stream_files: Vec<fs::File> = Vec::new();
+
+        // Build a temporary resp_data with empty body for template expansion
+        let tmp_resp = ResponseData {
+            status_line: status_line.clone(),
+            status_parts: StatusParts {
+                code: status_parts.code.clone(),
+                text: status_parts.text.clone(),
+                version: status_parts.version.clone(),
+            },
+            headers_raw: resp_headers_raw.clone(),
+            headers_json: resp_headers_json.clone(),
+            body_bytes: Vec::new(),
+        };
+
+        // Open stream file destinations
+        for (dest, _fmt) in &outputs {
+            if let Dest::FileStream(template) = dest {
+                let path = expand_path(template, &tmp_resp, &req_data);
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                stream_files.push(fs::File::create(&path).unwrap());
+            }
+        }
+
+        let stream_stdout = outputs.iter().any(|(d, _)| matches!(d, Dest::StdoutStream));
+        let stream_stderr = outputs.iter().any(|(d, _)| matches!(d, Dest::StderrStream));
+
+        // Only buffer body if a non-streaming destination needs it
+        let needs_body_buffer = outputs.iter().any(|(d, _)| {
+            matches!(d, Dest::Stdout | Dest::Stderr | Dest::FilePath(_))
+        });
+
+        let mut buffered_bytes = Vec::new();
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.unwrap();
+            for f in &mut stream_files {
+                f.write_all(&chunk).unwrap();
+            }
+            if stream_stdout {
+                io::stdout().write_all(&chunk).unwrap();
+            }
+            if stream_stderr {
+                io::stderr().write_all(&chunk).unwrap();
+            }
+            if needs_body_buffer {
+                buffered_bytes.extend_from_slice(&chunk);
+            }
+        }
+
+        buffered_bytes
+    } else {
+        resp.bytes().await.unwrap().to_vec()
+    };
 
     let resp_data = ResponseData {
         status_line,
@@ -241,11 +340,18 @@ async fn execute(line: &str, client: &Client, idx: usize, config: &Config) -> Ou
     };
 
     for (dest, fmt) in &outputs {
-        let data = render(fmt, &resp_data, &req_data);
         match dest {
-            Dest::Stdout => buf.stdout.extend_from_slice(&data),
-            Dest::Stderr => buf.stderr.extend_from_slice(&data),
+            Dest::FileStream(_) | Dest::StdoutStream | Dest::StderrStream => {}
+            Dest::Stdout => {
+                let data = render(fmt, &resp_data, &req_data);
+                buf.stdout.extend_from_slice(&data);
+            }
+            Dest::Stderr => {
+                let data = render(fmt, &resp_data, &req_data);
+                buf.stderr.extend_from_slice(&data);
+            }
             Dest::FilePath(template) => {
+                let data = render(fmt, &resp_data, &req_data);
                 let path = expand_path(template, &resp_data, &req_data);
                 buf.files.push((path, data.to_vec()));
             }
@@ -297,6 +403,7 @@ async fn main() {
         .collect();
 
     let config = Arc::new(config);
+    let concurrent = config.global_concurrency > 1;
     let global_sem = Arc::new(Semaphore::new(config.global_concurrency));
 
     // Create per-rule semaphores for rules that have concurrency limits
@@ -341,12 +448,11 @@ async fn main() {
 
         let handle = tokio::spawn(async move {
             let _global_permit = sem.acquire().await.unwrap();
-            // Acquire all per-rule permits
             let mut _rule_permits = Vec::new();
             for s in &needed_sems {
                 _rule_permits.push(s.acquire().await.unwrap());
             }
-            let buf = execute(&line, &client, idx, &config).await;
+            let buf = execute(&line, &client, idx, &config, concurrent).await;
             (idx, buf)
         });
         handles.push(handle);

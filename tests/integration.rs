@@ -392,3 +392,18 @@ fn concurrency_per_endpoint_limit() {
     assert!(out.matches("200").count() == 2);
     assert!(elapsed.as_secs() >= 2, "per-endpoint limit 1 should serialize requests, took {}s", elapsed.as_secs());
 }
+
+// --- Streaming ---
+
+#[test]
+fn file_stream_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("streamed.txt");
+    let file_key = format!("file://{}?stream", path.display());
+    let input = format!(r#"{{"g": "https://httpbin.org/get", "{}": "b", "1": "s"}}"#, file_key);
+    let out = jurl(&input);
+    assert_eq!(out, "HTTP/1.1 200 OK");
+    let file_content = std::fs::read_to_string(&path).unwrap();
+    let body: serde_json::Value = serde_json::from_str(&file_content).unwrap();
+    assert_eq!(body["url"], "https://httpbin.org/get");
+}

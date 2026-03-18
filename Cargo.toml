@@ -3,14 +3,15 @@ name = "jurl"
 version = "0.0.1"
 edition = "2024"
 license = "MIT"
-description = "JSON-driven HTTP client with shortcuts, flexible output routing, and rule-based middleware"
+description = "JSON-driven HTTP client with shortcuts, flexible output routing, rule-based middleware, concurrency, and streaming"
 keywords = ["http", "cli", "json", "curl", "rest"]
 categories = ["command-line-utilities", "web-programming::http-client"]
 
 [dependencies]
 argh = "0.1"
 base64 = "0.22"
-reqwest = { version = "0.12", features = ["json", "multipart"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", features = ["json", "multipart", "stream"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
 url = "2"

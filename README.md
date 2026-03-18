@@ -1,9 +1,9 @@
 # jurl
 
-`jurl` is an HTTP client focused on clarity, useful in one-off and batch mode.
-The `j` comes from JSON, since the default representation of requests, responses, and middleware is JSON.
-
+`jurl` is an HTTP client built for clarity, supporting one-off and batch requests with concurrency and streaming.
 It offers sensible shortcuts for common headers, flexible output routing, and rule-based middleware.
+
+The `j` comes from JSON, since this is the default representation of requests, responses, and middleware.
 
 Install with: `cargo install jurl`
 
@@ -134,7 +134,7 @@ echo '{"g": "https://httpbin.org/get", "h": {"Accept": "a!/xml"}}' | jurl
 
 ## Output
 
-By default, jurl writes `j(b,h,s)` (JSON with base64 body, headers, and status) to stdout. 
+By default, `jurl` writes `j(b,h,s)` (JSON with base64 body, headers, and status) to stdout. 
 To customize output, add to the request JSON key-value pairs like so:
 - key: the destination — `"1"` (stdout), `"2"` (stderr), or `"file://path"` (supports `{{atom}}` templates)
 - value: what to write — a raw atom like `b` or `s`, or `j(...)` to output them as JSON
@@ -204,7 +204,7 @@ jurl '{
 
 Merge order: config defaults → matching rules (in order) → per-request headers.
 
-### Concurrency
+### Concurrency and streaming
 
 By default, requests run sequentially (`concurrency: 1`). Set `concurrency` in batch config to run requests in parallel:
 
@@ -223,7 +223,25 @@ rules:
 EOF
 ```
 
-Output is buffered per-request and written atomically, so there is no interleaving.
+When running requests concurrently, outputs could interleave. `jurl` handles this automatically:
+
+- **File outputs with `{{idx}}` in the path** are guaranteed unique per request. These are streamed directly to disk — no buffering, constant memory regardless of response size.
+- **File outputs without `{{idx}}`** *could* collide across requests, so they are buffered and written atomically, unless otherwise stated with `?stream`
+- **stdout/stderr with `concurrency: 1`** — streamed directly (no interleaving risk with a single request in flight).
+- **stdout/stderr with `concurrency > 1`** — buffered and flushed atomically to prevent interleaving.
+
+**Override with `?stream`.** to force streaming on a file destination that `jurl` would otherwise buffer:
+- a static path you know is only used by one request
+- a dynamic path that acquires its uniqueness from other components apart from `{{idx}}`, e.g. some `{{md.*}}`
+
+Note that when `concurrency` is `1`, as is the case for one-off requests, streaming is automatically enabled, so you don't need to worry about
+large payloads causing OOM errors.
+
+```
+echo '{"g": "https://example.com/large.bin", "file://./large.bin?stream": "b", "1": "j(s)"}' | jurl
+```
+
+When streaming, the body is written chunk-by-chunk as it arrives. If another (non-streaming) destination also needs the body, it is still buffered for that destination — but the streaming file never accumulates the full response in memory.
 
 ## Cookbook
 
