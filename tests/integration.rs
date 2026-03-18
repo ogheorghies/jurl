@@ -175,6 +175,29 @@ fn auth_bearer_shortcut() {
     assert_eq!(body["headers"]["Authorization"], "Bearer tok123");
 }
 
+// --- Smart auth: bare token → Bearer ---
+
+#[test]
+fn auth_bare_token() {
+    let out = jurl(r#"{"g": "https://httpbin.org/get", "a!": "my-token", "1": "b"}"#);
+    let body = parse_json(&out);
+    assert_eq!(body["headers"]["Authorization"], "Bearer my-token");
+}
+
+#[test]
+fn auth_string_with_scheme_passthrough() {
+    let out = jurl(r#"{"g": "https://httpbin.org/get", "a!": "Basic dXNlcjpwYXNz", "1": "b"}"#);
+    let body = parse_json(&out);
+    assert_eq!(body["headers"]["Authorization"], "Basic dXNlcjpwYXNz");
+}
+
+#[test]
+fn auth_array_basic() {
+    let out = jurl(r#"{"g": "https://httpbin.org/get", "a!": ["user", "pass"], "1": "b"}"#);
+    let body = parse_json(&out);
+    assert_eq!(body["headers"]["Authorization"], "Basic dXNlcjpwYXNz");
+}
+
 // --- Content-Type prefix shortcuts ---
 
 #[test]

@@ -5,6 +5,8 @@ It offers sensible shortcuts for common headers, flexible output routing, and ru
 
 The `j` comes from JSON, since this is the default representation of requests, responses, and middleware.
 
+[Shortcuts](#header-shortcuts) · [Auth](#authorization) · [Output](#output) · [Concurrency](#concurrency-and-streaming) · [Batch config](#batch-config) · [Cookbook](#cookbook)
+
 Install with: `cargo install jurl`
 
 ```
@@ -105,6 +107,53 @@ echo '{"p": "https://httpbin.org/post", "c!": "f!", "b": {"user": "alice", "pass
 
 echo '{"p": "https://httpbin.org/post", "c!": "m!", "b": {"desc": "a photo", "file": "file:///tmp/img.png"}}' | jurl
 ```
+
+### Authorization
+
+The `a!` (or `auth!`) key sets the `Authorization` header. The auth scheme is inferred from the value type:
+
+**Bearer** — pass a string token:
+
+```
+echo '{"g": "https://httpbin.org/get", "a!": "my-token"}' | jurl
+# → Authorization: Bearer my-token
+```
+
+**Basic** — pass credentials as an array:
+
+```
+echo '{"g": "https://httpbin.org/get", "a!": ["user", "pass"]}' | jurl
+# → Authorization: Basic dXNlcjpwYXNz
+```
+
+**Other schemes** — if the string already contains a scheme prefix (has a space), it's passed through as-is:
+
+```
+echo '{"g": "https://httpbin.org/get", "a!": "Digest abc123"}' | jurl
+# → Authorization: Digest abc123
+```
+
+The explicit `basic!` and `bearer!` value prefixes also still work:
+
+```
+echo '{"g": "https://httpbin.org/get", "a!": "basic!user:pass"}' | jurl
+echo '{"g": "https://httpbin.org/get", "a!": "bearer!my-token"}' | jurl
+```
+
+In YAML:
+
+```yaml
+# bearer (most common)
+a!: my-token
+
+# basic
+a!: [user, pass]
+
+# explicit scheme
+a!: Digest abc123
+```
+
+`a!` works as a top-level key, inside `h:`, and in batch config rules.
 
 ### Header shortcuts
 
